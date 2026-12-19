@@ -1,58 +1,63 @@
 {
-  "latest_version": "v2.0.84",
-  "notes": "# v2.0.84-fix：修复受控重启时更新回执被启动清理导致自更新健康检查失败\n\n## 问题\n\nv2.0.83 收尾验证时，在隔离目录用官方 v2.0.82 Windows CLI 执行了一次真实自更新（本地测试更新源）：\n\n1. `/api/version/check` 正确发现新版本，下载、SHA-256 与 `--version` 校验均通过；\n2. worker 启动新版进程并进入 `applying`，但 30 秒后报错 `新版未在规定时间内通过健康检查`，并回滚到 v2.0.82。\n\n检查新版进程日志发现第一条更新相关日志为：\n\n```text\n[Updater] 已忽略无法确认的更新回执 ...\\.farm-update-xxx\\ready.json：非 macOS 平台没有确认 watchdog，不再拦截页面\n```\n\n## 根因\n\n`main_update.go` 的 `clearStaleUpdateReceipt()` 在非 macOS 平台启动时，只要 `FARM_UPDATE_RECEIPT` 对应路径还没有 `.confirmed` 文件，就立即 `os.Unsetenv(\"FARM_UPDATE_RECEIPT\")`。\n\n但独立程序自更新（`internal/updater/transaction.go` 的 `RunWorker`）正是把 `FARM_UPDATE_RECEIPT` 传给新版进程，让它通过 `PublishHealth` 写出就绪回执 `ready.json`；worker 通过健康检查后再写 `ready.json.confirmed`。启动时立刻清掉环境变量后，新版进程永远不会写 `ready.json`，worker 等待 30 秒超时、杀掉新版并回滚。Windows/Linux 独立程序自更新因此无法完成替换，用户看到的就是更新失败。\n\n## 实现\n\n- `main_update.go`：\n  - 启动时不再立即清除 `FARM_UPDATE_RECEIPT`，保留给受控启动的新版进程写就绪回执；\n  - 增加 `updateReceiptStaleAfter`（默认 45 秒，大于 worker 30 秒健康检查窗口）：若超时仍无 `.confirmed`（残留的旧更新 pending），在后台清理环境变量并记录日志，恢复页面服务，避免永久 503；\n  - macOS 仍保持原有 watchdog 流程不变。\n- `main_update_test.go`：新增：\n  - `TestSupervisedUpdateReceiptSurvivesStartup`：启动后环境变量保留，worker 写入 `.confirmed` 后不被清理；\n  - `TestStaleUpdateReceiptIsClearedAfterGrace`：无确认的残留回执在宽限期后被清理，页面不再被拦截。\n\n## 验证\n\n- 回归测试：`go test -count=1 -run \"TestSupervisedUpdateReceipt|TestStaleUpdateReceipt|TestProbationRequiresSupervisorCommit|TestUpdateGate\" -v .` 通过。\n- 真实自更新端到端（隔离目录 + 本地测试更新源，官方 v2.0.82 Windows CLI → v2.0.84 同源码构建产物）：\n  - 更新前 `current_version=v2.0.82`、`/api/version/check` 返回 `latest_version=v2.0.84`、`has_update=true`、`can_upgrade=true`；\n  - `POST /api/version/upgrade` 返回 `started`，轮询 `/api/version/status` 依次为 `applying` → `success`；\n  - 服务重启后 `/api/version/health` 返回 `v2.0.84`，可执行文件 SHA-256 与测试源候选安装包一致（33102848 字节 / `sha256:a5911fa3b40cafcd5360e1dec766cbf58720ee22baaea199279a72ba69c8c8d5`），`--version` 输出 `v2.0.84`。\n- 全量验证与发布记录见下方。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
-  "published_at": 1797687092229,
+  "latest_version": "v2.0.85",
+  "notes": "# v2.0.85-fix：修复软件更新弹窗排版溢出与更新日志 Markdown 排版\n\n## 问题\n\n用户截图反馈软件更新弹窗排版异常：\n\n1. 更新日志直接显示版本说明的原始 Markdown（`#`、`##`、编号列表等标记），文字包含未断行的路径/命令，撑宽了弹窗网格列；\n2. 版本对比块与安装包信息行右侧越过弹窗内容区、贴到卡片边缘，卡片右侧内边距丢失；\n3. 更新日志滚动区域出现横向滚动条，长文件名/长连接文本不会换行；\n4. 窄屏下最新版本号被 `break-all` 拆成两行，说明文字在宽/窄屏间对齐不一致。\n\n## 实现\n\n- `frontend/src/components/updater/UpdateNoticeDialog.vue`：\n  - `DialogContent` 增加 `grid-cols-1` 与 `overflow-x-hidden`，所有内容区补充 `min-w-0`，阻止长文本把隐式网格列撑出卡片；\n  - 版本对比块改为 `min-w-0 flex-1` 两栏 + 圆形箭头，版本号 `whitespace-nowrap` 并做响应式字号/间距，窄屏 360px 下不再折行；\n  - 安装包信息行改为可换行布局，文件名/大小 `break-all` 换行显示完整文本；\n  - 更新日志使用项目已有依赖 `marked` 渲染 GFM，经 `DOMPurify` 白名单净化后展示；版本号使用胶囊标签、日期右对齐，滚动区改为 `max-h-64 overflow-y-auto overflow-x-hidden`；\n  - 新增 `.release-notes` scoped 排版样式：标题、段落、有序/无序列表、行内代码、代码块、引用、链接与表格；行内代码使用 `inline-block max-width:100%`，短标记（如 `--version`）不会从中间断开，超长命令可内部换行且不横向溢出；\n  - 头部统一左对齐，图标与徽标 `shrink-0`，进度与错误提示补充 `min-w-0 break-words`。\n- 无新增依赖（`marked`、`dompurify` 已在 `frontend/package.json` 中）。\n\n## 验证\n\n- `pnpm --dir frontend exec vue-tsc -b`、`pnpm --dir frontend build` 通过。\n- 无头 Edge（CDP）真实页面验证：本地构建 v2.0.84 程序并配置模拟更新清单（`v2.0.84 → v2.0.85`，更新日志使用 `docs/versions/v2.0.84-fix/version.md` 全文 Markdown），在 1000×820、640×700、480×760、360×720 视口下检查：\n  - 弹窗与所有圆角内容块均位于视口内，内容块右边界与弹窗内边距对齐，无横向溢出；\n  - `.release-notes` 正确生成标题、列表、行内代码（6 个标题、10 个列表、101 个 `code`），不显示原始 `#`/`##`；\n  - 更新日志滚动容器仅纵向滚动（`scrollWidth == clientWidth`）；\n  - 截图确认版本对比、安装包信息、日志与底部按钮排版正常。\n- 后端未改动；发布前运行版本同步检查与相关测试，结果见发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.85`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.85`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
+  "published_at": 1797691844018,
   "assets": [
     {
       "name": "farm-linux-amd64-cli",
       "platform": "linux-amd64",
-      "version": "v2.0.84",
-      "size": 31678648,
-      "digest": "sha256:92ed2ac403b002845bd224b8c9c1a9f2fc6e400c6e60d27d6f215acf79402d52",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-linux-amd64-cli"
+      "version": "v2.0.85",
+      "size": 31756472,
+      "digest": "sha256:fe53c9ab52a7033f8f6c376ff0d27f23b49b084cdb2df75c44d70a069e88865f",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-linux-amd64-cli"
     },
     {
       "name": "farm-linux-arm64-cli",
       "platform": "linux-arm64",
-      "version": "v2.0.84",
-      "size": 29753528,
-      "digest": "sha256:57cee95f72d3fbe9a9030594be32c9019fca543debc222b8193d8b83b81222ed",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-linux-arm64-cli"
+      "version": "v2.0.85",
+      "size": 29884600,
+      "digest": "sha256:4607549ef922e47fee4877d10465ccef7d189bab6b6c5fbf25f788280a4f5ad1",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-linux-arm64-cli"
     },
     {
       "name": "farm-macos-amd64-cli",
       "platform": "macos-amd64",
-      "version": "v2.0.84",
-      "size": 32394224,
-      "digest": "sha256:b01b1b739c3a8d8f0c77607b015d6dacd6831a2b30589e9ac842d3bb9e65b826",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-macos-amd64-cli"
+      "version": "v2.0.85",
+      "size": 32472064,
+      "digest": "sha256:ddd9c3563e914cd5590d1909a2e2b21d3bd038b00fc92b930efed45b43eee804",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-macos-amd64-cli"
     },
     {
       "name": "farm-macos-arm64-cli",
       "platform": "macos-arm64",
-      "version": "v2.0.84",
-      "size": 30703202,
-      "digest": "sha256:93f4a3e35f0f740ae8c9bd6183a1c7b91a65c0325868e5edf998c0abaa95b434",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-macos-arm64-cli"
+      "version": "v2.0.85",
+      "size": 30785778,
+      "digest": "sha256:b65f9e92679aa4f30bb8de6097290dcd43ef96b40a888d14bf1bc4871e7f1790",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-macos-arm64-cli"
     },
     {
       "name": "farm-windows-cli-amd64.exe",
       "platform": "windows-amd64",
-      "version": "v2.0.84",
-      "size": 32313856,
-      "digest": "sha256:702161cc158c51289eadbbf8c3151ed19773940c67ac7b856e45a84152da5a7c",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-windows-cli-amd64.exe"
+      "version": "v2.0.85",
+      "size": 32392192,
+      "digest": "sha256:28f63bb8826595e9fc335f1ea9a5b8747152eb94d8c434e2ca5b1cacb0da1925",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-windows-cli-amd64.exe"
     },
     {
-      "name": "farm-v2.0.84-windows-x86_64-gui-setup.exe",
+      "name": "farm-v2.0.85-windows-x86_64-gui-setup.exe",
       "platform": "windows-desktop",
-      "version": "v2.0.84",
-      "size": 13912167,
-      "digest": "sha256:424fc3993074fac8108abcc21f3aaadf3fd498a96aa1f433db834fdb4138bec8",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-v2.0.84-windows-x86_64-gui-setup.exe"
+      "version": "v2.0.85",
+      "size": 13931789,
+      "digest": "sha256:9c5f7940fa434de8b3874945ac4f71d46e4bc8eb9f953be2ac535477b7a54310",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-v2.0.85-windows-x86_64-gui-setup.exe"
     }
   ],
   "releases": [
+    {
+      "version": "v2.0.85",
+      "notes": "# v2.0.85-fix：修复软件更新弹窗排版溢出与更新日志 Markdown 排版\n\n## 问题\n\n用户截图反馈软件更新弹窗排版异常：\n\n1. 更新日志直接显示版本说明的原始 Markdown（`#`、`##`、编号列表等标记），文字包含未断行的路径/命令，撑宽了弹窗网格列；\n2. 版本对比块与安装包信息行右侧越过弹窗内容区、贴到卡片边缘，卡片右侧内边距丢失；\n3. 更新日志滚动区域出现横向滚动条，长文件名/长连接文本不会换行；\n4. 窄屏下最新版本号被 `break-all` 拆成两行，说明文字在宽/窄屏间对齐不一致。\n\n## 实现\n\n- `frontend/src/components/updater/UpdateNoticeDialog.vue`：\n  - `DialogContent` 增加 `grid-cols-1` 与 `overflow-x-hidden`，所有内容区补充 `min-w-0`，阻止长文本把隐式网格列撑出卡片；\n  - 版本对比块改为 `min-w-0 flex-1` 两栏 + 圆形箭头，版本号 `whitespace-nowrap` 并做响应式字号/间距，窄屏 360px 下不再折行；\n  - 安装包信息行改为可换行布局，文件名/大小 `break-all` 换行显示完整文本；\n  - 更新日志使用项目已有依赖 `marked` 渲染 GFM，经 `DOMPurify` 白名单净化后展示；版本号使用胶囊标签、日期右对齐，滚动区改为 `max-h-64 overflow-y-auto overflow-x-hidden`；\n  - 新增 `.release-notes` scoped 排版样式：标题、段落、有序/无序列表、行内代码、代码块、引用、链接与表格；行内代码使用 `inline-block max-width:100%`，短标记（如 `--version`）不会从中间断开，超长命令可内部换行且不横向溢出；\n  - 头部统一左对齐，图标与徽标 `shrink-0`，进度与错误提示补充 `min-w-0 break-words`。\n- 无新增依赖（`marked`、`dompurify` 已在 `frontend/package.json` 中）。\n\n## 验证\n\n- `pnpm --dir frontend exec vue-tsc -b`、`pnpm --dir frontend build` 通过。\n- 无头 Edge（CDP）真实页面验证：本地构建 v2.0.84 程序并配置模拟更新清单（`v2.0.84 → v2.0.85`，更新日志使用 `docs/versions/v2.0.84-fix/version.md` 全文 Markdown），在 1000×820、640×700、480×760、360×720 视口下检查：\n  - 弹窗与所有圆角内容块均位于视口内，内容块右边界与弹窗内边距对齐，无横向溢出；\n  - `.release-notes` 正确生成标题、列表、行内代码（6 个标题、10 个列表、101 个 `code`），不显示原始 `#`/`##`；\n  - 更新日志滚动容器仅纵向滚动（`scrollWidth == clientWidth`）；\n  - 截图确认版本对比、安装包信息、日志与底部按钮排版正常。\n- 后端未改动；发布前运行版本同步检查与相关测试，结果见发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.85`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.85`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
+      "published_at": 1797691844015
+    },
     {
       "version": "v2.0.84",
       "notes": "# v2.0.84-fix：修复受控重启时更新回执被启动清理导致自更新健康检查失败\n\n## 问题\n\nv2.0.83 收尾验证时，在隔离目录用官方 v2.0.82 Windows CLI 执行了一次真实自更新（本地测试更新源）：\n\n1. `/api/version/check` 正确发现新版本，下载、SHA-256 与 `--version` 校验均通过；\n2. worker 启动新版进程并进入 `applying`，但 30 秒后报错 `新版未在规定时间内通过健康检查`，并回滚到 v2.0.82。\n\n检查新版进程日志发现第一条更新相关日志为：\n\n```text\n[Updater] 已忽略无法确认的更新回执 ...\\.farm-update-xxx\\ready.json：非 macOS 平台没有确认 watchdog，不再拦截页面\n```\n\n## 根因\n\n`main_update.go` 的 `clearStaleUpdateReceipt()` 在非 macOS 平台启动时，只要 `FARM_UPDATE_RECEIPT` 对应路径还没有 `.confirmed` 文件，就立即 `os.Unsetenv(\"FARM_UPDATE_RECEIPT\")`。\n\n但独立程序自更新（`internal/updater/transaction.go` 的 `RunWorker`）正是把 `FARM_UPDATE_RECEIPT` 传给新版进程，让它通过 `PublishHealth` 写出就绪回执 `ready.json`；worker 通过健康检查后再写 `ready.json.confirmed`。启动时立刻清掉环境变量后，新版进程永远不会写 `ready.json`，worker 等待 30 秒超时、杀掉新版并回滚。Windows/Linux 独立程序自更新因此无法完成替换，用户看到的就是更新失败。\n\n## 实现\n\n- `main_update.go`：\n  - 启动时不再立即清除 `FARM_UPDATE_RECEIPT`，保留给受控启动的新版进程写就绪回执；\n  - 增加 `updateReceiptStaleAfter`（默认 45 秒，大于 worker 30 秒健康检查窗口）：若超时仍无 `.confirmed`（残留的旧更新 pending），在后台清理环境变量并记录日志，恢复页面服务，避免永久 503；\n  - macOS 仍保持原有 watchdog 流程不变。\n- `main_update_test.go`：新增：\n  - `TestSupervisedUpdateReceiptSurvivesStartup`：启动后环境变量保留，worker 写入 `.confirmed` 后不被清理；\n  - `TestStaleUpdateReceiptIsClearedAfterGrace`：无确认的残留回执在宽限期后被清理，页面不再被拦截。\n\n## 验证\n\n- 回归测试：`go test -count=1 -run \"TestSupervisedUpdateReceipt|TestStaleUpdateReceipt|TestProbationRequiresSupervisorCommit|TestUpdateGate\" -v .` 通过。\n- 真实自更新端到端（隔离目录 + 本地测试更新源，官方 v2.0.82 Windows CLI → v2.0.84 同源码构建产物）：\n  - 更新前 `current_version=v2.0.82`、`/api/version/check` 返回 `latest_version=v2.0.84`、`has_update=true`、`can_upgrade=true`；\n  - `POST /api/version/upgrade` 返回 `started`，轮询 `/api/version/status` 依次为 `applying` → `success`；\n  - 服务重启后 `/api/version/health` 返回 `v2.0.84`，可执行文件 SHA-256 与测试源候选安装包一致（33102848 字节 / `sha256:a5911fa3b40cafcd5360e1dec766cbf58720ee22baaea199279a72ba69c8c8d5`），`--version` 输出 `v2.0.84`。\n- 全量验证与发布记录见下方。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
