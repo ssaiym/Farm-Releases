@@ -1,58 +1,63 @@
 {
-  "latest_version": "v2.0.83",
-  "notes": "# v2.0.83-fix：软件更新双源切换、自托管更新同步与更新配置解耦\n\n## 背景\n\n排查线上软件更新链路后确认三个问题：\n\n1. 线上中心 `xjp.ssai.cc:3444` 仍运行 v2.0.74，其自托管更新仓 `data/updates/index.json` 与 `/updates/latest.json` 也停在 v2.0.74；公开仓库已发布到 v2.0.82，但实际执行的公开仓库 `Build and Publish Release` 工作流只写 GitHub Release 与 Pages 清单，没有把产物同步到自托管更新源，公开仓库也没有对应管理凭据 Secret。旧版客户端（v2.0.75 及更早）仍跟随中心 `/updates`，因此看不到任何新版本。\n2. 中心配置 `configs/updater.json` 的 `server_url` 同时充当「检查更新的源地址」与「本机自托管清单的下载链接基地址」。把更新地址切到公开清单后，本机清单里的下载链接会被拼成外部地址 + 本地文件名，旧客户端会下载失败。\n3. 更新检查请求清单时未带 `Cache-Control: no-cache`，公开清单在 GitHub Pages/CDN 上可能继续返回缓存的旧版本。\n\n## 实现\n\n### 1. 更新源与清单下载地址解耦\n\n- `internal/updates/store.go`：`Config` 新增 `public_base`（清单下载链接基地址），与 `server_url`（检查更新使用的清单源）分离并校验协议；`LoadConfig`/`SaveConfig` 统一规范化。\n- `internal/updates/handlers.go`：`PUT /api/admin/updates/config` 在请求体未包含 `public_base` 时保留既有值，后台只提交 `enabled`/`server_url` 不会清掉本地下载基地址。\n- `updates_bind.go`：`resolveUpdateBase` 优先级调整为 `public_base` → `FARM_UPDATE_BASE` → `server_url` → 请求 Host；切换检查地址后，本机清单仍生成指向本机的下载链接。\n- `frontend/src/views/AdminView.vue`、`frontend/src/api/updates.ts`：更新源配置字段补充 `public_base`，页面标题与说明改为「更新地址 / 本机检查新版本使用的清单地址」。\n\n### 2. 清单刷新\n\n- `internal/updater/checker.go`：读取 `latest.json` 时发送 `Cache-Control: no-cache` 与 `Pragma: no-cache`，新版本发布后不必等待 CDN 缓存过期。\n\n### 3. 发布工作流同步自托管更新源\n\n- `.github/workflows/release.yml`（私有仓库手工入口）与公开仓库 `.github/workflows/release.yml`：在公开 Release、GitHub 清单校验完成后，将同一批 6 个平台产物（`windows-desktop`、`windows-amd64`、`linux-amd64`、`linux-arm64`、`macos-amd64`、`macos-arm64`）逐个发布到自托管更新源并校验平台版本/大小/摘要。\n- 凭据支持 `FARM_ADMIN_TOKEN` 或 `FARM_ADMIN_USER` + `FARM_ADMIN_PASSWORD`；服务地址取 `FARM_UPDATE_SERVER`（默认 `https://xjp.ssai.cc:3444`）；未配置凭据时明确跳过，不把缺少配置伪装成成功。\n- 公开仓库配置专用发布管理员凭据后，每次发布自动同步服务器；旧客户端从中心升级到 v2.0.76+ 后内置公开更新源自动生效。\n\n### 4. 文档\n\n- `docs/updating.md`、`docs/github-release.md`、`docs/glossary.md`、`public-release/docs/UPDATE.md` 补充双源优先级、`public_base`、发布同步步骤与旧版升级说明。\n\n## 验证\n\n- 后端：`go test -p 2 -count=1 ./...` 全量通过（含新增 `public_base` 配置校验/保留、`resolveUpdateBase` 优先级与清单请求头用例）。\n- 前端：`pnpm --dir frontend exec vue-tsc -b` 与 `pnpm --dir frontend build` 通过。\n- 发布脚本：`node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/prepare-release-notes.test.mjs scripts/check-public-manifest.test.mjs scripts/publish-update.test.mjs` 17/17 通过；`node scripts/sync-version.mjs --check` 一致。\n- 发布与服务器同步、中心部署、旧版/新版更新链路验证结果见下方发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.83`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 发布流程遵循 `docs/github-release.md`：提交并推送私有仓库 `main` 与 tag `v2.0.83`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与自托管中心更新源。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
-  "published_at": 1797684056177,
+  "latest_version": "v2.0.84",
+  "notes": "# v2.0.84-fix：修复受控重启时更新回执被启动清理导致自更新健康检查失败\n\n## 问题\n\nv2.0.83 收尾验证时，在隔离目录用官方 v2.0.82 Windows CLI 执行了一次真实自更新（本地测试更新源）：\n\n1. `/api/version/check` 正确发现新版本，下载、SHA-256 与 `--version` 校验均通过；\n2. worker 启动新版进程并进入 `applying`，但 30 秒后报错 `新版未在规定时间内通过健康检查`，并回滚到 v2.0.82。\n\n检查新版进程日志发现第一条更新相关日志为：\n\n```text\n[Updater] 已忽略无法确认的更新回执 ...\\.farm-update-xxx\\ready.json：非 macOS 平台没有确认 watchdog，不再拦截页面\n```\n\n## 根因\n\n`main_update.go` 的 `clearStaleUpdateReceipt()` 在非 macOS 平台启动时，只要 `FARM_UPDATE_RECEIPT` 对应路径还没有 `.confirmed` 文件，就立即 `os.Unsetenv(\"FARM_UPDATE_RECEIPT\")`。\n\n但独立程序自更新（`internal/updater/transaction.go` 的 `RunWorker`）正是把 `FARM_UPDATE_RECEIPT` 传给新版进程，让它通过 `PublishHealth` 写出就绪回执 `ready.json`；worker 通过健康检查后再写 `ready.json.confirmed`。启动时立刻清掉环境变量后，新版进程永远不会写 `ready.json`，worker 等待 30 秒超时、杀掉新版并回滚。Windows/Linux 独立程序自更新因此无法完成替换，用户看到的就是更新失败。\n\n## 实现\n\n- `main_update.go`：\n  - 启动时不再立即清除 `FARM_UPDATE_RECEIPT`，保留给受控启动的新版进程写就绪回执；\n  - 增加 `updateReceiptStaleAfter`（默认 45 秒，大于 worker 30 秒健康检查窗口）：若超时仍无 `.confirmed`（残留的旧更新 pending），在后台清理环境变量并记录日志，恢复页面服务，避免永久 503；\n  - macOS 仍保持原有 watchdog 流程不变。\n- `main_update_test.go`：新增：\n  - `TestSupervisedUpdateReceiptSurvivesStartup`：启动后环境变量保留，worker 写入 `.confirmed` 后不被清理；\n  - `TestStaleUpdateReceiptIsClearedAfterGrace`：无确认的残留回执在宽限期后被清理，页面不再被拦截。\n\n## 验证\n\n- 回归测试：`go test -count=1 -run \"TestSupervisedUpdateReceipt|TestStaleUpdateReceipt|TestProbationRequiresSupervisorCommit|TestUpdateGate\" -v .` 通过。\n- 真实自更新端到端（隔离目录 + 本地测试更新源，官方 v2.0.82 Windows CLI → v2.0.84 同源码构建产物）：\n  - 更新前 `current_version=v2.0.82`、`/api/version/check` 返回 `latest_version=v2.0.84`、`has_update=true`、`can_upgrade=true`；\n  - `POST /api/version/upgrade` 返回 `started`，轮询 `/api/version/status` 依次为 `applying` → `success`；\n  - 服务重启后 `/api/version/health` 返回 `v2.0.84`，可执行文件 SHA-256 与测试源候选安装包一致（33102848 字节 / `sha256:a5911fa3b40cafcd5360e1dec766cbf58720ee22baaea199279a72ba69c8c8d5`），`--version` 输出 `v2.0.84`。\n- 全量验证与发布记录见下方。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
+  "published_at": 1797687092229,
   "assets": [
     {
       "name": "farm-linux-amd64-cli",
       "platform": "linux-amd64",
-      "version": "v2.0.83",
+      "version": "v2.0.84",
       "size": 31678648,
-      "digest": "sha256:33dc16cd005e5f48ff7c53299fad2b1655f86fdc5c026cb633afd25a1efc1e77",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-linux-amd64-cli"
+      "digest": "sha256:92ed2ac403b002845bd224b8c9c1a9f2fc6e400c6e60d27d6f215acf79402d52",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-linux-amd64-cli"
     },
     {
       "name": "farm-linux-arm64-cli",
       "platform": "linux-arm64",
-      "version": "v2.0.83",
+      "version": "v2.0.84",
       "size": 29753528,
-      "digest": "sha256:2b699d002b6d67e8fd6a50f787ba30f198d983ff94e90062e046fe2797f6ede1",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-linux-arm64-cli"
+      "digest": "sha256:57cee95f72d3fbe9a9030594be32c9019fca543debc222b8193d8b83b81222ed",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-linux-arm64-cli"
     },
     {
       "name": "farm-macos-amd64-cli",
       "platform": "macos-amd64",
-      "version": "v2.0.83",
+      "version": "v2.0.84",
       "size": 32394224,
-      "digest": "sha256:ab5498f789e7d0a6be25acdd3866ef92688445b3acbb8a139ae30c7a30cd29b2",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-macos-amd64-cli"
+      "digest": "sha256:b01b1b739c3a8d8f0c77607b015d6dacd6831a2b30589e9ac842d3bb9e65b826",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-macos-amd64-cli"
     },
     {
       "name": "farm-macos-arm64-cli",
       "platform": "macos-arm64",
-      "version": "v2.0.83",
+      "version": "v2.0.84",
       "size": 30703202,
-      "digest": "sha256:93ccf3c2b0e8804af0140f8312c069e2cd360300f50fb454c51690a6aa0186ec",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-macos-arm64-cli"
+      "digest": "sha256:93f4a3e35f0f740ae8c9bd6183a1c7b91a65c0325868e5edf998c0abaa95b434",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-macos-arm64-cli"
     },
     {
       "name": "farm-windows-cli-amd64.exe",
       "platform": "windows-amd64",
-      "version": "v2.0.83",
+      "version": "v2.0.84",
       "size": 32313856,
-      "digest": "sha256:4a3246813bc0846ce9da369f00d64b82d800e39a66ab3c63aaba98c2d8cdba5e",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-windows-cli-amd64.exe"
+      "digest": "sha256:702161cc158c51289eadbbf8c3151ed19773940c67ac7b856e45a84152da5a7c",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-windows-cli-amd64.exe"
     },
     {
-      "name": "farm-v2.0.83-windows-x86_64-gui-setup.exe",
+      "name": "farm-v2.0.84-windows-x86_64-gui-setup.exe",
       "platform": "windows-desktop",
-      "version": "v2.0.83",
-      "size": 13903405,
-      "digest": "sha256:66efd56da6ce87ebd15a44a564f7d3e9182b119a9ae469aab1b6b439bdb45873",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.83/farm-v2.0.83-windows-x86_64-gui-setup.exe"
+      "version": "v2.0.84",
+      "size": 13912167,
+      "digest": "sha256:424fc3993074fac8108abcc21f3aaadf3fd498a96aa1f433db834fdb4138bec8",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.84/farm-v2.0.84-windows-x86_64-gui-setup.exe"
     }
   ],
   "releases": [
+    {
+      "version": "v2.0.84",
+      "notes": "# v2.0.84-fix：修复受控重启时更新回执被启动清理导致自更新健康检查失败\n\n## 问题\n\nv2.0.83 收尾验证时，在隔离目录用官方 v2.0.82 Windows CLI 执行了一次真实自更新（本地测试更新源）：\n\n1. `/api/version/check` 正确发现新版本，下载、SHA-256 与 `--version` 校验均通过；\n2. worker 启动新版进程并进入 `applying`，但 30 秒后报错 `新版未在规定时间内通过健康检查`，并回滚到 v2.0.82。\n\n检查新版进程日志发现第一条更新相关日志为：\n\n```text\n[Updater] 已忽略无法确认的更新回执 ...\\.farm-update-xxx\\ready.json：非 macOS 平台没有确认 watchdog，不再拦截页面\n```\n\n## 根因\n\n`main_update.go` 的 `clearStaleUpdateReceipt()` 在非 macOS 平台启动时，只要 `FARM_UPDATE_RECEIPT` 对应路径还没有 `.confirmed` 文件，就立即 `os.Unsetenv(\"FARM_UPDATE_RECEIPT\")`。\n\n但独立程序自更新（`internal/updater/transaction.go` 的 `RunWorker`）正是把 `FARM_UPDATE_RECEIPT` 传给新版进程，让它通过 `PublishHealth` 写出就绪回执 `ready.json`；worker 通过健康检查后再写 `ready.json.confirmed`。启动时立刻清掉环境变量后，新版进程永远不会写 `ready.json`，worker 等待 30 秒超时、杀掉新版并回滚。Windows/Linux 独立程序自更新因此无法完成替换，用户看到的就是更新失败。\n\n## 实现\n\n- `main_update.go`：\n  - 启动时不再立即清除 `FARM_UPDATE_RECEIPT`，保留给受控启动的新版进程写就绪回执；\n  - 增加 `updateReceiptStaleAfter`（默认 45 秒，大于 worker 30 秒健康检查窗口）：若超时仍无 `.confirmed`（残留的旧更新 pending），在后台清理环境变量并记录日志，恢复页面服务，避免永久 503；\n  - macOS 仍保持原有 watchdog 流程不变。\n- `main_update_test.go`：新增：\n  - `TestSupervisedUpdateReceiptSurvivesStartup`：启动后环境变量保留，worker 写入 `.confirmed` 后不被清理；\n  - `TestStaleUpdateReceiptIsClearedAfterGrace`：无确认的残留回执在宽限期后被清理，页面不再被拦截。\n\n## 验证\n\n- 回归测试：`go test -count=1 -run \"TestSupervisedUpdateReceipt|TestStaleUpdateReceipt|TestProbationRequiresSupervisorCommit|TestUpdateGate\" -v .` 通过。\n- 真实自更新端到端（隔离目录 + 本地测试更新源，官方 v2.0.82 Windows CLI → v2.0.84 同源码构建产物）：\n  - 更新前 `current_version=v2.0.82`、`/api/version/check` 返回 `latest_version=v2.0.84`、`has_update=true`、`can_upgrade=true`；\n  - `POST /api/version/upgrade` 返回 `started`，轮询 `/api/version/status` 依次为 `applying` → `success`；\n  - 服务重启后 `/api/version/health` 返回 `v2.0.84`，可执行文件 SHA-256 与测试源候选安装包一致（33102848 字节 / `sha256:a5911fa3b40cafcd5360e1dec766cbf58720ee22baaea199279a72ba69c8c8d5`），`--version` 输出 `v2.0.84`。\n- 全量验证与发布记录见下方。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
+      "published_at": 1797687092227
+    },
     {
       "version": "v2.0.83",
       "notes": "# v2.0.83-fix：软件更新双源切换、自托管更新同步与更新配置解耦\n\n## 背景\n\n排查线上软件更新链路后确认三个问题：\n\n1. 线上中心 `xjp.ssai.cc:3444` 仍运行 v2.0.74，其自托管更新仓 `data/updates/index.json` 与 `/updates/latest.json` 也停在 v2.0.74；公开仓库已发布到 v2.0.82，但实际执行的公开仓库 `Build and Publish Release` 工作流只写 GitHub Release 与 Pages 清单，没有把产物同步到自托管更新源，公开仓库也没有对应管理凭据 Secret。旧版客户端（v2.0.75 及更早）仍跟随中心 `/updates`，因此看不到任何新版本。\n2. 中心配置 `configs/updater.json` 的 `server_url` 同时充当「检查更新的源地址」与「本机自托管清单的下载链接基地址」。把更新地址切到公开清单后，本机清单里的下载链接会被拼成外部地址 + 本地文件名，旧客户端会下载失败。\n3. 更新检查请求清单时未带 `Cache-Control: no-cache`，公开清单在 GitHub Pages/CDN 上可能继续返回缓存的旧版本。\n\n## 实现\n\n### 1. 更新源与清单下载地址解耦\n\n- `internal/updates/store.go`：`Config` 新增 `public_base`（清单下载链接基地址），与 `server_url`（检查更新使用的清单源）分离并校验协议；`LoadConfig`/`SaveConfig` 统一规范化。\n- `internal/updates/handlers.go`：`PUT /api/admin/updates/config` 在请求体未包含 `public_base` 时保留既有值，后台只提交 `enabled`/`server_url` 不会清掉本地下载基地址。\n- `updates_bind.go`：`resolveUpdateBase` 优先级调整为 `public_base` → `FARM_UPDATE_BASE` → `server_url` → 请求 Host；切换检查地址后，本机清单仍生成指向本机的下载链接。\n- `frontend/src/views/AdminView.vue`、`frontend/src/api/updates.ts`：更新源配置字段补充 `public_base`，页面标题与说明改为「更新地址 / 本机检查新版本使用的清单地址」。\n\n### 2. 清单刷新\n\n- `internal/updater/checker.go`：读取 `latest.json` 时发送 `Cache-Control: no-cache` 与 `Pragma: no-cache`，新版本发布后不必等待 CDN 缓存过期。\n\n### 3. 发布工作流同步自托管更新源\n\n- `.github/workflows/release.yml`（私有仓库手工入口）与公开仓库 `.github/workflows/release.yml`：在公开 Release、GitHub 清单校验完成后，将同一批 6 个平台产物（`windows-desktop`、`windows-amd64`、`linux-amd64`、`linux-arm64`、`macos-amd64`、`macos-arm64`）逐个发布到自托管更新源并校验平台版本/大小/摘要。\n- 凭据支持 `FARM_ADMIN_TOKEN` 或 `FARM_ADMIN_USER` + `FARM_ADMIN_PASSWORD`；服务地址取 `FARM_UPDATE_SERVER`（默认 `https://xjp.ssai.cc:3444`）；未配置凭据时明确跳过，不把缺少配置伪装成成功。\n- 公开仓库配置专用发布管理员凭据后，每次发布自动同步服务器；旧客户端从中心升级到 v2.0.76+ 后内置公开更新源自动生效。\n\n### 4. 文档\n\n- `docs/updating.md`、`docs/github-release.md`、`docs/glossary.md`、`public-release/docs/UPDATE.md` 补充双源优先级、`public_base`、发布同步步骤与旧版升级说明。\n\n## 验证\n\n- 后端：`go test -p 2 -count=1 ./...` 全量通过（含新增 `public_base` 配置校验/保留、`resolveUpdateBase` 优先级与清单请求头用例）。\n- 前端：`pnpm --dir frontend exec vue-tsc -b` 与 `pnpm --dir frontend build` 通过。\n- 发布脚本：`node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/prepare-release-notes.test.mjs scripts/check-public-manifest.test.mjs scripts/publish-update.test.mjs` 17/17 通过；`node scripts/sync-version.mjs --check` 一致。\n- 发布与服务器同步、中心部署、旧版/新版更新链路验证结果见下方发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.83`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 发布流程遵循 `docs/github-release.md`：提交并推送私有仓库 `main` 与 tag `v2.0.83`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与自托管中心更新源。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
