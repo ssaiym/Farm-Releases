@@ -38,11 +38,10 @@ Farm 是一款基于 Go 与 WebCodecs 的 Android 设备投屏与控制工具，
 
 ## 更新方式
 
+- v2.0.76 起，官方发布版本默认从 `https://ssaiym.github.io/Farm-Releases/updates` 检查更新，无需手工配置；旧版本请在后台填写该更新源，或手动安装一次新版本。
 - 桌面客户端：在应用内检查更新，或从 Releases 下载最新安装包覆盖安装。
-- 自行部署的服务：在后台配置更新源，或替换对应的可执行文件。
-- 更新源地址：`https://ssaiym.github.io/Farm-Releases/updates`（其下提供 `latest.json`）。
-
-更新前建议备份正在使用的数据目录与配置。更新包均带 SHA-256 校验值，记录在 `updates/latest.json` 中。
+- 自行部署的服务：在后台配置自建更新源，或替换对应的可执行文件；显式配置优先于官方默认源。
+- 更新包均带 SHA-256 校验值，记录在 `updates/latest.json` 中；更新前建议备份正在使用的数据目录与配置。
 
 ## 说明
 
