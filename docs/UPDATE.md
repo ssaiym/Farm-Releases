@@ -36,7 +36,7 @@
 1. 在私有源码仓库修改代码并更新版本号与版本文档。
 2. 提交并推送 `main`，运行相关测试。
 3. 创建并推送与 `VERSION` 一致的 tag，例如 `v2.0.75`。
-4. 私有仓库 Actions 自动构建各平台产物，发布到本仓库的 Releases，并更新 `updates/latest.json` 与 `docs/`。
+4. 公开仓库 Actions 通过只读 deploy key 检出私有源码的对应 tag，构建各平台产物，发布到本仓库的 Releases，并更新 `updates/latest.json` 与 `docs/`。
 5. 在 Releases 与 `updates/latest.json` 核对版本、文件大小与 SHA-256。
 
 本仓库不包含源代码，也不接受直接提交构建产物；请通过 Releases 下载正式版本。
