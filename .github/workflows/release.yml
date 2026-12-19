@@ -13,6 +13,7 @@ permissions:
 
 env:
   FARM_RELEASE_REPOSITORY: ${{ github.repository }}
+  FARM_DEFAULT_UPDATE_SOURCE: https://ssaiym.github.io/Farm-Releases/updates
 
 jobs:
   build:
@@ -60,7 +61,7 @@ jobs:
         run: |
           test "$(cat VERSION | tr -d '\r\n')" = "$RELEASE_TAG"
           node scripts/sync-version.mjs --check
-          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs
+          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/check-public-manifest.test.mjs
       - name: Build
         working-directory: source
         env:
@@ -69,7 +70,7 @@ jobs:
           CGO_ENABLED: 0
         run: |
           output_name="farm-${{ matrix.suffix }}"
-          bash scripts/build.sh --no-bump -trimpath -ldflags="-s -w -X main.distributionMode=cli" -o "${output_name}"
+          bash scripts/build.sh --no-bump -trimpath -ldflags="-s -w -X main.distributionMode=cli -X main.defaultUpdateSource=${FARM_DEFAULT_UPDATE_SOURCE}" -o "${output_name}"
           echo "BINARY_NAME=${output_name}" >> "$GITHUB_ENV"
       - name: Verify native Linux CLI launch mode
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
@@ -124,7 +125,7 @@ jobs:
         run: |
           test "$(cat VERSION | tr -d '\r\n')" = "$RELEASE_TAG"
           node scripts/sync-version.mjs --check
-          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs
+          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/check-public-manifest.test.mjs
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             test -n "$FARM_UPDATER_PUBLIC_KEY"
             echo "FARM_DESKTOP_SIGNED=1" >> "$GITHUB_ENV"
@@ -206,6 +207,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Validate tagged source version
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          test "$(cat VERSION | tr -d '
+')" = "$RELEASE_TAG"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          node scripts/sync-version.mjs --check
+          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/check-public-manifest.test.mjs
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
