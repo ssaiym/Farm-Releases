@@ -27,6 +27,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       DESKTOP_BUNDLES: dmg
+      FARM_DEFAULT_UPDATE_SOURCE: https://ssaiym.github.io/Farm-Releases/updates
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
@@ -62,7 +63,7 @@ jobs:
           test "$(cat VERSION | tr -d '\r\n')" = "$RELEASE_TAG"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           node scripts/sync-version.mjs --check
-          node --test scripts/sync-version.test.mjs
+          node --test scripts/sync-version.test.mjs scripts/check-public-manifest.test.mjs
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: pnpm --dir desktop install --frozen-lockfile
       - name: Build macOS GUI disk image
