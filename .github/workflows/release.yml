@@ -299,3 +299,33 @@ jobs:
           done
           echo "Public update manifest not updated for ${RELEASE_TAG}" >&2
           exit 1
+      - name: Publish to self-hosted update source
+        env:
+          FARM_ADMIN_TOKEN: ${{ secrets.FARM_ADMIN_TOKEN }}
+          FARM_ADMIN_USER: ${{ secrets.FARM_ADMIN_USER }}
+          FARM_ADMIN_PASSWORD: ${{ secrets.FARM_ADMIN_PASSWORD }}
+          FARM_UPDATE_SERVER: ${{ vars.FARM_UPDATE_SERVER }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if [ -z "${FARM_ADMIN_TOKEN:-}" ] && { [ -z "${FARM_ADMIN_USER:-}" ] || [ -z "${FARM_ADMIN_PASSWORD:-}" ]; }; then
+            echo "Self-hosted update credentials not configured; skipping sync"
+            exit 0
+          fi
+          SERVER="${FARM_UPDATE_SERVER:-https://xjp.ssai.cc:3444}"
+          ASSETS="${GITHUB_WORKSPACE}/release-assets"
+          echo "Publishing ${RELEASE_TAG} to ${SERVER}"
+          publish() {
+            local file="$1" platform="$2"
+            test -f "$file" || { echo "missing release asset: $file" >&2; exit 1; }
+            echo "→ $platform $(basename "$file")"
+            node scripts/publish-update.mjs               --server "$SERVER"               --file "$file"               --platform "$platform"               --version "$RELEASE_TAG"               --notes-file "${GITHUB_WORKSPACE}/release-notes.md"               --no-enable
+          }
+          desktop_installer="$(ls "$ASSETS"/*windows-x86_64-gui-setup.exe | head -n 1)"
+          publish "$desktop_installer" windows-desktop
+          publish "$ASSETS/farm-windows-cli-amd64.exe" windows-amd64
+          publish "$ASSETS/farm-linux-amd64-cli" linux-amd64
+          publish "$ASSETS/farm-linux-arm64-cli" linux-arm64
+          publish "$ASSETS/farm-macos-amd64-cli" macos-amd64
+          publish "$ASSETS/farm-macos-arm64-cli" macos-arm64
