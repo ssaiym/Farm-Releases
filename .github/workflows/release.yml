@@ -219,7 +219,7 @@ jobs:
       - name: Assemble desktop update manifest
         working-directory: source
         env:
-          RELEASE_NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+          RELEASE_NOTES_FILE: ${{ github.workspace }}/release-notes.md
         run: node scripts/merge-desktop-manifests.mjs "${GITHUB_WORKSPACE}/artifacts" windows-x86_64
       - name: Select nine programs and the GUI update index
         working-directory: source
