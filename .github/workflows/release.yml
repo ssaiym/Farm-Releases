@@ -1,0 +1,291 @@
+name: Build and Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布 tag，必须与私有源码仓库的 VERSION 一致（例如 v2.0.75）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FARM_RELEASE_REPOSITORY: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: linux-amd64-cli
+          - goos: linux
+            goarch: arm64
+            suffix: linux-arm64-cli
+          - goos: darwin
+            goarch: amd64
+            suffix: macos-amd64-cli
+          - goos: darwin
+            goarch: arm64
+            suffix: macos-arm64-cli
+          - goos: windows
+            goarch: amd64
+            suffix: windows-cli-amd64.exe
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ssaiym/Farm
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.7.0'
+      - name: Validate release version
+        working-directory: source
+        run: |
+          test "$(cat VERSION | tr -d '\r\n')" = "$RELEASE_TAG"
+          node scripts/sync-version.mjs --check
+          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs
+      - name: Build
+        working-directory: source
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          output_name="farm-${{ matrix.suffix }}"
+          bash scripts/build.sh --no-bump -trimpath -ldflags="-s -w -X main.distributionMode=cli" -o "${output_name}"
+          echo "BINARY_NAME=${output_name}" >> "$GITHUB_ENV"
+      - name: Verify native Linux CLI launch mode
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        working-directory: source
+        run: node scripts/verification/cli-mode.mjs farm-${{ matrix.suffix }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.suffix }}
+          path: source/farm-${{ matrix.suffix }}
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: source
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      FARM_UPDATER_PUBLIC_KEY: ${{ vars.FARM_UPDATER_PUBLIC_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      DESKTOP_BUNDLES: ${{ matrix.bundles }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ssaiym/Farm
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.7.0'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.90.0'
+      - name: Validate release version and signing configuration
+        shell: bash
+        run: |
+          test "$(cat VERSION | tr -d '\r\n')" = "$RELEASE_TAG"
+          node scripts/sync-version.mjs --check
+          node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            test -n "$FARM_UPDATER_PUBLIC_KEY"
+            echo "FARM_DESKTOP_SIGNED=1" >> "$GITHUB_ENV"
+          else
+            echo "FARM_DESKTOP_SIGNED=0" >> "$GITHUB_ENV"
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY 未配置，构建未签名桌面安装包；新版 Windows 原生更新仍按 SHA-256 校验"
+          fi
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - run: pnpm --dir desktop install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build complete signed desktop packages
+        if: env.FARM_DESKTOP_SIGNED == '1'
+        run: node scripts/build-desktop.mjs --signed --no-bump
+      - name: Build unsigned desktop packages
+        if: env.FARM_DESKTOP_SIGNED == '0'
+        run: node scripts/build-desktop.mjs --no-bump
+      - name: Verify updater signature and corruption rejection
+        if: env.FARM_DESKTOP_SIGNED == '1'
+        run: node scripts/verification/update-signature.mjs
+      - name: Go regression
+        run: |
+          python -m pip install ./packages/python-sdk
+          go test ./...
+      - name: Verify db package
+        run: go test -count=3 ./internal/db
+      - name: Verify embedded service cache
+        run: cargo test --locked --manifest-path desktop/Cargo.toml embedded_service::tests
+      - name: Verify standalone Windows GUI service
+        shell: pwsh
+        run: |
+          $standalone = Join-Path $env:RUNNER_TEMP 'farm-standalone'
+          New-Item -ItemType Directory -Force $standalone | Out-Null
+          Copy-Item desktop/target/release/farm-gui.exe (Join-Path $standalone 'farm-windows-gui-amd64.exe')
+          node scripts/verification/standalone-gui.mjs (Join-Path $standalone 'farm-windows-gui-amd64.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify desktop service lifecycle
+        run: node scripts/verification/desktop-service.mjs
+      - name: Verify release manifest contracts
+        run: node scripts/verification/release-manifest.mjs
+      - name: Generate platform update manifest
+        run: node scripts/desktop-manifest.mjs desktop/target/release/bundle ${{ matrix.target }} desktop-manifest-${{ matrix.target }}.json ${{ inputs.tag }}
+      - name: Name standalone GUI executable
+        shell: pwsh
+        run: Copy-Item desktop/target/release/farm-gui.exe desktop/target/release/farm-windows-gui-amd64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: |
+            source/desktop/target/release/bundle/**/*.sig
+            source/desktop/target/release/bundle/**/*.exe
+            source/desktop-manifest-${{ matrix.target }}.json
+            source/desktop/target/release/farm-windows-gui-amd64.exe
+
+  macos-dmg:
+    uses: ./.github/workflows/macos-dmg.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets: inherit
+
+  release:
+    needs: [build, desktop, macos-dmg]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout public release repository
+        uses: actions/checkout@v4
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ssaiym/Farm
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: source
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Prepare nonempty release notes for the tagged commit
+        id: notes
+        working-directory: source
+        run: |
+          node scripts/prepare-release-notes.mjs "$RELEASE_TAG" --target HEAD --output "${GITHUB_WORKSPACE}/release-notes.md"
+          echo "notes_file=release-notes.md" >> "$GITHUB_OUTPUT"
+      - name: Assemble desktop update manifest
+        working-directory: source
+        env:
+          RELEASE_NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+        run: node scripts/merge-desktop-manifests.mjs "${GITHUB_WORKSPACE}/artifacts" windows-x86_64
+      - name: Select nine programs and the GUI update index
+        working-directory: source
+        run: node scripts/release-assets.mjs "${GITHUB_WORKSPACE}/artifacts" desktop-latest.json "${GITHUB_WORKSPACE}/release-assets"
+      - name: Create or update Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --notes-file release-notes.md
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --notes-file release-notes.md --target main
+          fi
+      - name: Verify published version, notes and assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,body,assets,isDraft,isPrerelease,url > release-metadata.json
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const release = JSON.parse(fs.readFileSync('release-metadata.json', 'utf8'));
+          const notes = fs.readFileSync('release-notes.md', 'utf8').trim();
+          const tag = process.env.RELEASE_TAG;
+          const expected = fs.readdirSync('release-assets').sort();
+          const actual = release.assets.map(asset => asset.name).sort();
+          if (!notes || release.tagName !== tag || release.body.trim() !== notes || release.isDraft || release.isPrerelease) {
+            throw new Error('Public release tag, notes or state mismatch');
+          }
+          if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+            throw new Error('Public release assets mismatch: ' + JSON.stringify({ expected, actual }));
+          }
+          console.log('PASS: public release verified: ' + release.url);
+          NODE
+      - name: Sync public docs and update manifest
+        run: |
+          set -euo pipefail
+          test -d source/public-release
+          cp source/public-release/README.md README.md
+          rm -rf docs
+          mkdir -p docs updates
+          cp -R source/public-release/docs/. docs/
+          node source/scripts/public-release-manifest.mjs "$GITHUB_WORKSPACE/release-assets" "$RELEASE_TAG" "$GITHUB_WORKSPACE/release-notes.md" updates/latest.json updates/latest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md docs updates
+          if git diff --cached --quiet; then
+            echo "Public docs and manifest unchanged"
+          else
+            git commit -m "docs: publish ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi
+      - name: Verify public update manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 8); do
+            if gh api "repos/${GITHUB_REPOSITORY}/contents/updates/latest.json?ref=main" \
+              -H "Accept: application/vnd.github.raw" > public-manifest.json 2>/dev/null; then
+              if node source/scripts/check-public-manifest.mjs public-manifest.json "$RELEASE_TAG"; then
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+          echo "Public update manifest not updated for ${RELEASE_TAG}" >&2
+          exit 1
