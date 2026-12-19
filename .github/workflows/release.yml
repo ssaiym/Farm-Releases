@@ -212,8 +212,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          test "$(cat VERSION | tr -d '
-')" = "$RELEASE_TAG"
+          test "$(cat VERSION | tr -d '[:space:]')" = "$RELEASE_TAG"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           node scripts/sync-version.mjs --check
           node --test scripts/sync-version.test.mjs scripts/public-release-manifest.test.mjs scripts/check-public-manifest.test.mjs
