@@ -1,58 +1,63 @@
 {
-  "latest_version": "v2.0.85",
-  "notes": "# v2.0.85-fix：修复软件更新弹窗排版溢出与更新日志 Markdown 排版\n\n## 问题\n\n用户截图反馈软件更新弹窗排版异常：\n\n1. 更新日志直接显示版本说明的原始 Markdown（`#`、`##`、编号列表等标记），文字包含未断行的路径/命令，撑宽了弹窗网格列；\n2. 版本对比块与安装包信息行右侧越过弹窗内容区、贴到卡片边缘，卡片右侧内边距丢失；\n3. 更新日志滚动区域出现横向滚动条，长文件名/长连接文本不会换行；\n4. 窄屏下最新版本号被 `break-all` 拆成两行，说明文字在宽/窄屏间对齐不一致。\n\n## 实现\n\n- `frontend/src/components/updater/UpdateNoticeDialog.vue`：\n  - `DialogContent` 增加 `grid-cols-1` 与 `overflow-x-hidden`，所有内容区补充 `min-w-0`，阻止长文本把隐式网格列撑出卡片；\n  - 版本对比块改为 `min-w-0 flex-1` 两栏 + 圆形箭头，版本号 `whitespace-nowrap` 并做响应式字号/间距，窄屏 360px 下不再折行；\n  - 安装包信息行改为可换行布局，文件名/大小 `break-all` 换行显示完整文本；\n  - 更新日志使用项目已有依赖 `marked` 渲染 GFM，经 `DOMPurify` 白名单净化后展示；版本号使用胶囊标签、日期右对齐，滚动区改为 `max-h-64 overflow-y-auto overflow-x-hidden`；\n  - 新增 `.release-notes` scoped 排版样式：标题、段落、有序/无序列表、行内代码、代码块、引用、链接与表格；行内代码使用 `inline-block max-width:100%`，短标记（如 `--version`）不会从中间断开，超长命令可内部换行且不横向溢出；\n  - 头部统一左对齐，图标与徽标 `shrink-0`，进度与错误提示补充 `min-w-0 break-words`。\n- 无新增依赖（`marked`、`dompurify` 已在 `frontend/package.json` 中）。\n\n## 验证\n\n- `pnpm --dir frontend exec vue-tsc -b`、`pnpm --dir frontend build` 通过。\n- 无头 Edge（CDP）真实页面验证：本地构建 v2.0.84 程序并配置模拟更新清单（`v2.0.84 → v2.0.85`，更新日志使用 `docs/versions/v2.0.84-fix/version.md` 全文 Markdown），在 1000×820、640×700、480×760、360×720 视口下检查：\n  - 弹窗与所有圆角内容块均位于视口内，内容块右边界与弹窗内边距对齐，无横向溢出；\n  - `.release-notes` 正确生成标题、列表、行内代码（6 个标题、10 个列表、101 个 `code`），不显示原始 `#`/`##`；\n  - 更新日志滚动容器仅纵向滚动（`scrollWidth == clientWidth`）；\n  - 截图确认版本对比、安装包信息、日志与底部按钮排版正常。\n- 后端未改动；发布前运行版本同步检查与相关测试，结果见发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.85`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.85`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
-  "published_at": 1797691844018,
+  "latest_version": "v2.0.86",
+  "notes": "# v2.0.86-feature：后台使用观测（在线用户/客户端、登录 IP 与使用时长）\n\n## 目标\n\n后台管理需要看清软件实际被多少人打开和使用：\n\n1. 展示了在线用户数（已登录客户端或仍有活跃登录会话的用户）；\n2. 展示使用中的客户端数，包含已登录中心账号的客户端与未登记/未登录账号的匿名客户端；\n3. 展示安装包下载统计（按资产/IP/日去重），以及今日活跃用户、累计使用客户端；\n4. 留存每次登录的来源 IP、时间、下线时间与使用时长；\n5. 留存每次客户端运行区间（机器、账号、开始/结束时间、时长），账号切换或客户端重启会拆分新记录；\n6. 提供后台“使用记录”页与概览“实时使用”卡片，以及用户列表的在线/最近登录 IP 展示。\n\n## 实现\n\n### 数据结构与迁移\n\n- `internal/db/usage.go`：新增 `login_records`、`client_usage_sessions`、`asset_downloads` 三张表与查询索引；\n  - 登录记录仅通过 token 的 SHA-256（`session_key`）关联会话，不存储原始 token；\n  - 客户端使用区间按节点与客户端运行开始时间标识，账号身份变化或重启新建区间，心跳超时（60s）自动收尾；匿名客户端记录为未登录客户端；\n  - 下载统计按 `(asset, ip, day)` 去重累计，`on conflict` 更新次数与最近下载时间；\n  - 提供在线用户 IDs（在线客户端登录用户 ∪ 5 分钟内活跃会话用户）、最近登录视图与汇总统计。\n- `internal/db/db.go`：`SchemaVersion` 由 13400 提升至 13500，定向升级只新增使用观测结构，保留既有数据；全新库同样创建新表。\n\n### 登录与客户端身份记录\n\n- `internal/auth/service.go`：登录成功后写入登录记录（来源按是否携带机器码区分 `client`/`web`），写入失败回滚会话并返回错误；`resolveSession` 每次触达同步回写 `last_seen_at`。\n- `internal/auth/account.go`：自助注册可携带机器码/主机名，同样记录来源 IP、UA 与来源类型。\n- `internal/auth/handlers.go`：用户列表返回在线、最近登录时间/来源 IP 与最近活跃时间。\n- 登出、管理员踢下线、撤销用户访问、改密/停用、过期清理和删除账号均关闭对应登录记录并计算时长（`internal/db/users.go`、`internal/db/revocations.go`）。\n- `internal/client/service.go`、`internal/node/service.go`、`roles_wiring.go`：客户端登记/心跳携带机器码、主机名、登录账号身份与客户端启动时间；`localClient` 在心跳启动前注册身份提供者，避免首个心跳被记为匿名。\n- `internal/center/service.go`、`internal/center/handlers.go`：处理心跳时记录来源 IP 并同步客户端在线区间；节点回收定时器同时关闭超时客户端区间。\n\n### 后台接口与下载统计\n\n- 新增管理员接口：`GET /api/admin/activity/online-clients`、`GET /api/admin/activity/login-records`、`GET /api/admin/activity/client-sessions`，支持关键字、时间范围、分页与参数校验（`internal/center/activity.go`）。\n- `GET /api/admin/stats` 增加 `usage`：在线用户、在线/今日活跃客户端、累计客户端、今日登录、安装包下载次数与独立 IP、今日活跃用户等。\n- `internal/updates/handlers.go`、`internal/updates/store.go`、`main.go`：仅对 `/updates/{asset}` 成功 GET 下载按资产元信息记录下载（排除 HEAD、清单与 404），记录 IP、UA 与时间；统计失败仅记日志，不阻塞下载。\n\n### 后台界面\n\n- 新增 `frontend/src/components/admin/AdminUsage.vue`“使用记录”页（仅中心角色）：\n  - 顶部 5 张统计卡：在线用户、使用中客户端、今日活跃用户、累计使用客户端、安装包下载；\n  - “在线客户端 / 登录记录 / 客户端使用”三个子页签，支持时间范围、搜索、刷新与分页（每页 10 条），在线页签每 15s 自动刷新（仅页面可见时）；\n  - 表格展示客户端/账号/IP、登录与退出时间、状态标签、使用时长；未登录客户端显示“未登录客户端”，使用区间区分使用中/切换账号/重启客户端/已结束；\n  - 加载、空态与移动端布局均按现有胶囊卡片风格适配，无横向溢出。\n- `frontend/src/views/AdminView.vue`：侧边栏新增“使用记录”；概览页新增“实时使用”卡片区（在线用户、使用中客户端、今日活跃用户、累计客户端/下载）与“查看使用记录”入口。\n- `frontend/src/components/admin/AdminUsers.vue`：用户列表与详情显示在线徽标、最近登录时间/来源 IP 与最近活跃。\n- `frontend/src/api/center.ts`、`frontend/src/api/auth.ts`：新增使用观测接口与类型。\n- `docs/glossary.md`：登记“使用记录”术语、接口与统计口径。\n\n## 统计口径与边界\n\n- 在线客户端：节点心跳 60s 内视为在线；客户端未登录中心账号仍计为在线客户端（记为未登录客户端），但只有已登记到中心的节点才能上报。\n- 在线用户：60s 内有在线客户端心跳的登录用户，或 5 分钟内有活跃会话的中心/Web 用户。\n- 今日指标按中心服务器本地日界统计；登录记录保留完整历史，列表支持“今天 / 近 7 天 / 近 30 天 / 全部”。\n- 使用时长：已结束记录为退出/最后活跃与登录时间之差；仍活跃的离线记录以 `last_seen_at` 截止。\n- 安装包下载统计只覆盖本服务器 `/updates/{asset}` 下载，不包含 GitHub 公开 Release 下载；同一资产同一 IP 同一天只计一次，并记录累计次数。\n- 历史数据自本版本部署后开始累计，升级前没有回填。\n\n## 验证\n\n- 后端全量：`go test -p 2 -count=1 ./...` 54 个包全部通过（新增 `internal/db/usage_test.go`、`internal/auth/usage_test.go`、`internal/node/presence_test.go`、`internal/center/activity_test.go`、`internal/updates/download_hook_test.go`）。\n- 前端：`pnpm --dir frontend exec vue-tsc -b --pretty false` 通过；`pnpm --dir frontend build` 成功。\n- 临时中心实测：本地构建中心服务（`--listen 127.0.0.1:18099`）写入种子数据后校验 API，返回 3 个在线客户端（2 个已登录 + 1 个未登录）、3 个在线用户、今日登录 4 次、累计客户端 3、下载 3 次/3 个独立 IP。\n- 无头 Edge（CDP）真实登录 `http://127.0.0.1:18099/admin` 验证：\n  - 概览“实时使用”卡片指标显示 3/3/3/3，无横向溢出；\n  - 在线客户端页显示 3 台客户端、登录账号、来源 IP 与未登录客户端；\n  - 登录记录页显示客户端登录、来源 IP、退出状态与使用时长；\n  - 客户端使用页显示 3 台客户端、使用时长与“使用中”状态；\n  - 用户页显示在线徽标、最近登录时间与来源 IP；\n  - 390px 移动视口无横向溢出（`scrollWidth=390`）；截图检查视觉风格符合胶囊卡片风格。\n- 发布脚本：`node --test scripts/*.test.mjs` 22/22 通过；`node scripts/sync-version.mjs --check` 通过。\n\n## 未验证范围\n\n- 17 台现场节点与真机实际升级后上报在线状态未执行，仅通过单元测试与临时中心验证。\n- GitHub 公开 Release 下载未纳入本服务器下载统计（口径如此，非遗漏）。\n- 未登录客户端仅在节点已向中心登记时可见，无法发现完全未配置中心的离线客户端。\n- 升级前历史登录/使用数据不会回填。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.86`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.86`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（待验证）\n\n- 待发布后补充提交、tag、Actions run、Release 附件、清单与中心部署验证结果。",
+  "published_at": 1797933612611,
   "assets": [
     {
       "name": "farm-linux-amd64-cli",
       "platform": "linux-amd64",
-      "version": "v2.0.85",
-      "size": 31756472,
-      "digest": "sha256:fe53c9ab52a7033f8f6c376ff0d27f23b49b084cdb2df75c44d70a069e88865f",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-linux-amd64-cli"
+      "version": "v2.0.86",
+      "size": 31871160,
+      "digest": "sha256:d465c41d1edf961864f858b5b897c7cee59b1151c2b47c9f12e41e9dc53092ba",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-linux-amd64-cli"
     },
     {
       "name": "farm-linux-arm64-cli",
       "platform": "linux-arm64",
-      "version": "v2.0.85",
-      "size": 29884600,
-      "digest": "sha256:4607549ef922e47fee4877d10465ccef7d189bab6b6c5fbf25f788280a4f5ad1",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-linux-arm64-cli"
+      "version": "v2.0.86",
+      "size": 30015672,
+      "digest": "sha256:3d281adfc080df7561261b49a18208a1798c378ba023099a307973b50cefff3f",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-linux-arm64-cli"
     },
     {
       "name": "farm-macos-amd64-cli",
       "platform": "macos-amd64",
-      "version": "v2.0.85",
-      "size": 32472064,
-      "digest": "sha256:ddd9c3563e914cd5590d1909a2e2b21d3bd038b00fc92b930efed45b43eee804",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-macos-amd64-cli"
+      "version": "v2.0.86",
+      "size": 32592896,
+      "digest": "sha256:2f058046182b55973497577ca27b5ec7f7610df10feffb827620d5b755218bf4",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-macos-amd64-cli"
     },
     {
       "name": "farm-macos-arm64-cli",
       "platform": "macos-arm64",
-      "version": "v2.0.85",
-      "size": 30785778,
-      "digest": "sha256:b65f9e92679aa4f30bb8de6097290dcd43ef96b40a888d14bf1bc4871e7f1790",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-macos-arm64-cli"
+      "version": "v2.0.86",
+      "size": 30886946,
+      "digest": "sha256:df34b14d9bfb772ba5bfe1e9894b8c4bab5aabf75e8c5f956451c3bdf688a87d",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-macos-arm64-cli"
     },
     {
       "name": "farm-windows-cli-amd64.exe",
       "platform": "windows-amd64",
-      "version": "v2.0.85",
-      "size": 32392192,
-      "digest": "sha256:28f63bb8826595e9fc335f1ea9a5b8747152eb94d8c434e2ca5b1cacb0da1925",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-windows-cli-amd64.exe"
+      "version": "v2.0.86",
+      "size": 32509952,
+      "digest": "sha256:7f2bef4432b049e437b2d3268a743093a5d9f9866be4a640a9e87d5d96a68b25",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-windows-cli-amd64.exe"
     },
     {
-      "name": "farm-v2.0.85-windows-x86_64-gui-setup.exe",
+      "name": "farm-v2.0.86-windows-x86_64-gui-setup.exe",
       "platform": "windows-desktop",
-      "version": "v2.0.85",
-      "size": 13931789,
-      "digest": "sha256:9c5f7940fa434de8b3874945ac4f71d46e4bc8eb9f953be2ac535477b7a54310",
-      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.85/farm-v2.0.85-windows-x86_64-gui-setup.exe"
+      "version": "v2.0.86",
+      "size": 13951831,
+      "digest": "sha256:baca778f9386d14b4bfa675fafab3444fcbc68435cec9326c6ea142ebd5f0592",
+      "url": "https://github.com/ssaiym/Farm-Releases/releases/download/v2.0.86/farm-v2.0.86-windows-x86_64-gui-setup.exe"
     }
   ],
   "releases": [
+    {
+      "version": "v2.0.86",
+      "notes": "# v2.0.86-feature：后台使用观测（在线用户/客户端、登录 IP 与使用时长）\n\n## 目标\n\n后台管理需要看清软件实际被多少人打开和使用：\n\n1. 展示了在线用户数（已登录客户端或仍有活跃登录会话的用户）；\n2. 展示使用中的客户端数，包含已登录中心账号的客户端与未登记/未登录账号的匿名客户端；\n3. 展示安装包下载统计（按资产/IP/日去重），以及今日活跃用户、累计使用客户端；\n4. 留存每次登录的来源 IP、时间、下线时间与使用时长；\n5. 留存每次客户端运行区间（机器、账号、开始/结束时间、时长），账号切换或客户端重启会拆分新记录；\n6. 提供后台“使用记录”页与概览“实时使用”卡片，以及用户列表的在线/最近登录 IP 展示。\n\n## 实现\n\n### 数据结构与迁移\n\n- `internal/db/usage.go`：新增 `login_records`、`client_usage_sessions`、`asset_downloads` 三张表与查询索引；\n  - 登录记录仅通过 token 的 SHA-256（`session_key`）关联会话，不存储原始 token；\n  - 客户端使用区间按节点与客户端运行开始时间标识，账号身份变化或重启新建区间，心跳超时（60s）自动收尾；匿名客户端记录为未登录客户端；\n  - 下载统计按 `(asset, ip, day)` 去重累计，`on conflict` 更新次数与最近下载时间；\n  - 提供在线用户 IDs（在线客户端登录用户 ∪ 5 分钟内活跃会话用户）、最近登录视图与汇总统计。\n- `internal/db/db.go`：`SchemaVersion` 由 13400 提升至 13500，定向升级只新增使用观测结构，保留既有数据；全新库同样创建新表。\n\n### 登录与客户端身份记录\n\n- `internal/auth/service.go`：登录成功后写入登录记录（来源按是否携带机器码区分 `client`/`web`），写入失败回滚会话并返回错误；`resolveSession` 每次触达同步回写 `last_seen_at`。\n- `internal/auth/account.go`：自助注册可携带机器码/主机名，同样记录来源 IP、UA 与来源类型。\n- `internal/auth/handlers.go`：用户列表返回在线、最近登录时间/来源 IP 与最近活跃时间。\n- 登出、管理员踢下线、撤销用户访问、改密/停用、过期清理和删除账号均关闭对应登录记录并计算时长（`internal/db/users.go`、`internal/db/revocations.go`）。\n- `internal/client/service.go`、`internal/node/service.go`、`roles_wiring.go`：客户端登记/心跳携带机器码、主机名、登录账号身份与客户端启动时间；`localClient` 在心跳启动前注册身份提供者，避免首个心跳被记为匿名。\n- `internal/center/service.go`、`internal/center/handlers.go`：处理心跳时记录来源 IP 并同步客户端在线区间；节点回收定时器同时关闭超时客户端区间。\n\n### 后台接口与下载统计\n\n- 新增管理员接口：`GET /api/admin/activity/online-clients`、`GET /api/admin/activity/login-records`、`GET /api/admin/activity/client-sessions`，支持关键字、时间范围、分页与参数校验（`internal/center/activity.go`）。\n- `GET /api/admin/stats` 增加 `usage`：在线用户、在线/今日活跃客户端、累计客户端、今日登录、安装包下载次数与独立 IP、今日活跃用户等。\n- `internal/updates/handlers.go`、`internal/updates/store.go`、`main.go`：仅对 `/updates/{asset}` 成功 GET 下载按资产元信息记录下载（排除 HEAD、清单与 404），记录 IP、UA 与时间；统计失败仅记日志，不阻塞下载。\n\n### 后台界面\n\n- 新增 `frontend/src/components/admin/AdminUsage.vue`“使用记录”页（仅中心角色）：\n  - 顶部 5 张统计卡：在线用户、使用中客户端、今日活跃用户、累计使用客户端、安装包下载；\n  - “在线客户端 / 登录记录 / 客户端使用”三个子页签，支持时间范围、搜索、刷新与分页（每页 10 条），在线页签每 15s 自动刷新（仅页面可见时）；\n  - 表格展示客户端/账号/IP、登录与退出时间、状态标签、使用时长；未登录客户端显示“未登录客户端”，使用区间区分使用中/切换账号/重启客户端/已结束；\n  - 加载、空态与移动端布局均按现有胶囊卡片风格适配，无横向溢出。\n- `frontend/src/views/AdminView.vue`：侧边栏新增“使用记录”；概览页新增“实时使用”卡片区（在线用户、使用中客户端、今日活跃用户、累计客户端/下载）与“查看使用记录”入口。\n- `frontend/src/components/admin/AdminUsers.vue`：用户列表与详情显示在线徽标、最近登录时间/来源 IP 与最近活跃。\n- `frontend/src/api/center.ts`、`frontend/src/api/auth.ts`：新增使用观测接口与类型。\n- `docs/glossary.md`：登记“使用记录”术语、接口与统计口径。\n\n## 统计口径与边界\n\n- 在线客户端：节点心跳 60s 内视为在线；客户端未登录中心账号仍计为在线客户端（记为未登录客户端），但只有已登记到中心的节点才能上报。\n- 在线用户：60s 内有在线客户端心跳的登录用户，或 5 分钟内有活跃会话的中心/Web 用户。\n- 今日指标按中心服务器本地日界统计；登录记录保留完整历史，列表支持“今天 / 近 7 天 / 近 30 天 / 全部”。\n- 使用时长：已结束记录为退出/最后活跃与登录时间之差；仍活跃的离线记录以 `last_seen_at` 截止。\n- 安装包下载统计只覆盖本服务器 `/updates/{asset}` 下载，不包含 GitHub 公开 Release 下载；同一资产同一 IP 同一天只计一次，并记录累计次数。\n- 历史数据自本版本部署后开始累计，升级前没有回填。\n\n## 验证\n\n- 后端全量：`go test -p 2 -count=1 ./...` 54 个包全部通过（新增 `internal/db/usage_test.go`、`internal/auth/usage_test.go`、`internal/node/presence_test.go`、`internal/center/activity_test.go`、`internal/updates/download_hook_test.go`）。\n- 前端：`pnpm --dir frontend exec vue-tsc -b --pretty false` 通过；`pnpm --dir frontend build` 成功。\n- 临时中心实测：本地构建中心服务（`--listen 127.0.0.1:18099`）写入种子数据后校验 API，返回 3 个在线客户端（2 个已登录 + 1 个未登录）、3 个在线用户、今日登录 4 次、累计客户端 3、下载 3 次/3 个独立 IP。\n- 无头 Edge（CDP）真实登录 `http://127.0.0.1:18099/admin` 验证：\n  - 概览“实时使用”卡片指标显示 3/3/3/3，无横向溢出；\n  - 在线客户端页显示 3 台客户端、登录账号、来源 IP 与未登录客户端；\n  - 登录记录页显示客户端登录、来源 IP、退出状态与使用时长；\n  - 客户端使用页显示 3 台客户端、使用时长与“使用中”状态；\n  - 用户页显示在线徽标、最近登录时间与来源 IP；\n  - 390px 移动视口无横向溢出（`scrollWidth=390`）；截图检查视觉风格符合胶囊卡片风格。\n- 发布脚本：`node --test scripts/*.test.mjs` 22/22 通过；`node scripts/sync-version.mjs --check` 通过。\n\n## 未验证范围\n\n- 17 台现场节点与真机实际升级后上报在线状态未执行，仅通过单元测试与临时中心验证。\n- GitHub 公开 Release 下载未纳入本服务器下载统计（口径如此，非遗漏）。\n- 未登录客户端仅在节点已向中心登记时可见，无法发现完全未配置中心的离线客户端。\n- 升级前历史登录/使用数据不会回填。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.86`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.86`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（待验证）\n\n- 待发布后补充提交、tag、Actions run、Release 附件、清单与中心部署验证结果。",
+      "published_at": 1797933612608
+    },
     {
       "version": "v2.0.85",
       "notes": "# v2.0.85-fix：修复软件更新弹窗排版溢出与更新日志 Markdown 排版\n\n## 问题\n\n用户截图反馈软件更新弹窗排版异常：\n\n1. 更新日志直接显示版本说明的原始 Markdown（`#`、`##`、编号列表等标记），文字包含未断行的路径/命令，撑宽了弹窗网格列；\n2. 版本对比块与安装包信息行右侧越过弹窗内容区、贴到卡片边缘，卡片右侧内边距丢失；\n3. 更新日志滚动区域出现横向滚动条，长文件名/长连接文本不会换行；\n4. 窄屏下最新版本号被 `break-all` 拆成两行，说明文字在宽/窄屏间对齐不一致。\n\n## 实现\n\n- `frontend/src/components/updater/UpdateNoticeDialog.vue`：\n  - `DialogContent` 增加 `grid-cols-1` 与 `overflow-x-hidden`，所有内容区补充 `min-w-0`，阻止长文本把隐式网格列撑出卡片；\n  - 版本对比块改为 `min-w-0 flex-1` 两栏 + 圆形箭头，版本号 `whitespace-nowrap` 并做响应式字号/间距，窄屏 360px 下不再折行；\n  - 安装包信息行改为可换行布局，文件名/大小 `break-all` 换行显示完整文本；\n  - 更新日志使用项目已有依赖 `marked` 渲染 GFM，经 `DOMPurify` 白名单净化后展示；版本号使用胶囊标签、日期右对齐，滚动区改为 `max-h-64 overflow-y-auto overflow-x-hidden`；\n  - 新增 `.release-notes` scoped 排版样式：标题、段落、有序/无序列表、行内代码、代码块、引用、链接与表格；行内代码使用 `inline-block max-width:100%`，短标记（如 `--version`）不会从中间断开，超长命令可内部换行且不横向溢出；\n  - 头部统一左对齐，图标与徽标 `shrink-0`，进度与错误提示补充 `min-w-0 break-words`。\n- 无新增依赖（`marked`、`dompurify` 已在 `frontend/package.json` 中）。\n\n## 验证\n\n- `pnpm --dir frontend exec vue-tsc -b`、`pnpm --dir frontend build` 通过。\n- 无头 Edge（CDP）真实页面验证：本地构建 v2.0.84 程序并配置模拟更新清单（`v2.0.84 → v2.0.85`，更新日志使用 `docs/versions/v2.0.84-fix/version.md` 全文 Markdown），在 1000×820、640×700、480×760、360×720 视口下检查：\n  - 弹窗与所有圆角内容块均位于视口内，内容块右边界与弹窗内边距对齐，无横向溢出；\n  - `.release-notes` 正确生成标题、列表、行内代码（6 个标题、10 个列表、101 个 `code`），不显示原始 `#`/`##`；\n  - 更新日志滚动容器仅纵向滚动（`scrollWidth == clientWidth`）；\n  - 截图确认版本对比、安装包信息、日志与底部按钮排版正常。\n- 后端未改动；发布前运行版本同步检查与相关测试，结果见发布记录。\n\n## 版本与发布\n\n- `VERSION` 提升至 `v2.0.85`，通过 `node scripts/sync-version.mjs` 同步前端/桌面/Python SDK 版本清单。\n- 按既有流程提交推送私有仓库 `main` 与 tag `v2.0.85`，触发公开仓库 `ssaiym/Farm-Releases` 的 `Build and Publish Release` 工作流，验证 Release 附件、公开清单与服务器自托管更新源同步。\n\n## 发布记录（2026-12-19）\n\n- 待发布完成后补充。",
